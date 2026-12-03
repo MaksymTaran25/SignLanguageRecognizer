@@ -1,8 +1,9 @@
-"""Non-blocking text-to-speech for the demo.
+"""Text-to-speech for the demo.
 
-macOS has the `say` binary built in, so we shell out via subprocess.Popen
-(no extra dependency, no main-loop stalling). On Linux/Windows we try
-pyttsx3 if it's installed; otherwise speech is silently disabled.
+On macOS the built-in `say` program is started as a separate process, so
+speaking never holds up the video loop and needs no extra package. Elsewhere
+pyttsx3 is used if it is installed (it speaks before returning, so the picture
+pauses for the length of the word); without it the demo stays silent.
 """
 
 import shutil

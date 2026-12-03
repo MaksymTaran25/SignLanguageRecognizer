@@ -1,12 +1,15 @@
-"""Download WLASL videos for the 20-word subset and extract keypoints.
+"""Download the WLASL clips of the vocabulary and extract samples from them.
 
-Usage:
-    python download_wlasl.py                # Download + extract keypoints
-    python download_wlasl.py --download-only # Just download videos
-    python download_wlasl.py --extract-only  # Just extract from already-downloaded videos
+    python download_wlasl.py                  # download, then extract
+    python download_wlasl.py --download-only
+    python download_wlasl.py --extract-only   # from the clips already on disk
 
-Requires: yt-dlp, mediapipe, opencv-python
-    pip install yt-dlp
+WLASL (https://github.com/dxli94/WLASL) lists, for every sign, video clips of
+several signers. Most are hosted on sites that have removed them since, so
+expect a handful of clips per sign. They are useful as a test on people other
+than yourself. Read the terms of WLASL before using its clips.
+
+Needs yt-dlp (it is in requirements.txt).
 """
 
 import argparse
@@ -15,268 +18,208 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 
 import cv2
 import numpy as np
 
 import config
+from dataset import SAMPLE_SHAPE, count_samples
 from keypoints import HandKeypointExtractor, normalize_frame, resample_sequence
 
-EXPECTED_SHAPE = (config.SEQUENCE_LENGTH, config.FRAME_FEATURE_DIM)
-
-# Find yt-dlp: check PATH first, then common pip install location
-YT_DLP = "yt-dlp"
-_user_bin = os.path.join(os.path.expanduser("~"), "Library", "Python", "3.9", "bin", "yt-dlp")
-if not shutil.which(YT_DLP) and os.path.exists(_user_bin):
-    YT_DLP = _user_bin
-
-WLASL_JSON_URL = "https://raw.githubusercontent.com/dxli94/WLASL/master/start_kit/WLASL_v0.3.json"
+WLASL_JSON_URL = ("https://raw.githubusercontent.com/dxli94/WLASL/master/"
+                  "start_kit/WLASL_v0.3.json")
 WLASL_JSON_PATH = os.path.join(config.DATA_DIR, "WLASL_v0.3.json")
 VIDEO_DIR = os.path.join(config.DATA_DIR, "videos")
 
-# Map our vocabulary to WLASL gloss names (WLASL uses lowercase, no underscores)
-VOCAB_TO_GLOSS = {
-    "hello": "hello",
-    "thank_you": "thank you",
-    "yes": "yes",
-    "no": "no",
-    "please": "please",
-    "sorry": "sorry",
-    "help": "help",
-    "want": "want",
-    "eat": "eat",
-    "drink": "drink",
-    "home": "home",
-    "friend": "friend",
-    "name": "name",
-    "more": "more",
-    "stop": "stop",
-    "good": "good",
-    "bad": "bad",
-    "water": "water",
-    "I": "I",
-    "you": "you",
-}
+# Frames read from a clip. More than a sample holds, because not every frame
+# shows a hand the detector finds.
+FRAMES_PER_CLIP = max(config.FRAMES_PER_SIGN, config.SEQUENCE_LENGTH * 2)
+
+
+def gloss_of(sign):
+    """The name WLASL uses for a sign of the vocabulary."""
+    return sign.replace("_", " ").lower()
+
+
+def yt_dlp_command():
+    """How to start yt-dlp: the program on PATH, or the module of this Python."""
+    if shutil.which("yt-dlp"):
+        return ["yt-dlp"]
+    return [sys.executable, "-m", "yt_dlp"]
 
 
 def download_json():
-    """Download the WLASL annotation JSON if not present."""
+    """Download the WLASL annotation file if it is not there yet."""
     if os.path.exists(WLASL_JSON_PATH):
-        print(f"WLASL JSON already exists at {WLASL_JSON_PATH}")
         return
     os.makedirs(config.DATA_DIR, exist_ok=True)
-    print("Downloading WLASL annotation JSON...")
-    subprocess.run(
-        ["curl", "-L", "-o", WLASL_JSON_PATH, WLASL_JSON_URL],
-        check=True,
-    )
+    print("Downloading the WLASL annotations ...")
+    urllib.request.urlretrieve(WLASL_JSON_URL, WLASL_JSON_PATH)
     print(f"Saved to {WLASL_JSON_PATH}")
 
 
 def load_annotations():
-    """Load WLASL JSON and return entries for our 20-word subset."""
+    """Return {sign: WLASL entry} for the signs of the vocabulary."""
     with open(WLASL_JSON_PATH) as f:
-        data = json.load(f)
-
-    # Build a gloss → entry mapping
-    gloss_map = {}
-    for entry in data:
-        gloss_map[entry["gloss"].lower()] = entry
+        entries = {entry["gloss"].lower(): entry for entry in json.load(f)}
 
     subset = {}
-    for vocab_word, wlasl_gloss in VOCAB_TO_GLOSS.items():
-        if wlasl_gloss.lower() in gloss_map:
-            subset[vocab_word] = gloss_map[wlasl_gloss.lower()]
-            n = len(subset[vocab_word].get("instances", []))
-            print(f"  Found '{wlasl_gloss}' → {n} instances")
-        else:
-            print(f"  WARNING: '{wlasl_gloss}' not found in WLASL")
-
+    for sign in config.VOCABULARY:
+        entry = entries.get(gloss_of(sign))
+        if entry is None:
+            print(f"  '{gloss_of(sign)}' is not in WLASL")
+            continue
+        subset[sign] = entry
+        print(f"  {sign}: {len(entry.get('instances', []))} clips listed")
     return subset
 
 
 def download_videos(subset):
-    """Download videos for each sign using yt-dlp."""
+    """Download the clips of every sign with yt-dlp. Clips on disk are kept."""
     os.makedirs(VIDEO_DIR, exist_ok=True)
-    total_downloaded = 0
+    yt_dlp = yt_dlp_command()
+    downloaded = 0
 
-    for vocab_word, entry in subset.items():
-        sign_dir = os.path.join(VIDEO_DIR, vocab_word)
+    for sign, entry in subset.items():
+        sign_dir = os.path.join(VIDEO_DIR, sign)
         os.makedirs(sign_dir, exist_ok=True)
-
         instances = entry.get("instances", [])
-        print(f"\n--- {vocab_word}: {len(instances)} instances ---")
+        print(f"\n{sign}: {len(instances)} clips listed")
 
         for inst in instances:
             video_id = inst.get("video_id", "")
-            url = inst.get("url", "")
+            url = inst.get("url", "") or (f"https://www.youtube.com/watch?v={video_id}"
+                                          if video_id else "")
             instance_id = inst.get("instance_id", 0)
-
-            if not url and not video_id:
-                continue
-
             output_path = os.path.join(sign_dir, f"{instance_id}.mp4")
-            if os.path.exists(output_path):
+            if not url or os.path.exists(output_path):
                 continue
-
-            source_url = url if url else f"https://www.youtube.com/watch?v={video_id}"
 
             try:
                 result = subprocess.run(
-                    [
-                        YT_DLP,
+                    yt_dlp + [
                         "--quiet", "--no-warnings",
                         "-f", "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
                         "-o", output_path,
                         "--socket-timeout", "10",
                         "--retries", "2",
-                        source_url,
+                        url,
                     ],
                     capture_output=True, text=True, timeout=60,
                 )
-                if result.returncode == 0 and os.path.exists(output_path):
-                    total_downloaded += 1
-                    print(f"  Downloaded instance {instance_id}")
-            except (subprocess.TimeoutExpired, Exception) as e:
-                print(f"  Failed instance {instance_id}: {e}")
-
-    print(f"\nTotal videos downloaded: {total_downloaded}")
-
-
-def extract_keypoints_from_videos(subset):
-    """Extract per-frame keypoint sequences from downloaded videos.
-
-    Each output .npy stores a (SEQUENCE_LENGTH, FRAME_FEATURE_DIM) array,
-    matching what collect_data.py and demo.py produce at inference time.
-    Frames are horizontally flipped before extraction so the handedness-slot
-    convention (slot 0 = leftmost-in-image) matches webcam-mirrored capture.
-    """
-    os.makedirs(config.RAW_DIR, exist_ok=True)
-
-    with HandKeypointExtractor(static_image_mode=True,
-                               max_num_hands=config.MAX_HANDS) as extractor:
-        for vocab_word in subset:
-            sign_video_dir = os.path.join(VIDEO_DIR, vocab_word)
-            sign_output_dir = os.path.join(config.RAW_DIR, vocab_word)
-            os.makedirs(sign_output_dir, exist_ok=True)
-
-            if not os.path.isdir(sign_video_dir):
-                print(f"  No videos for '{vocab_word}', skipping")
+            except (subprocess.TimeoutExpired, OSError) as error:
+                print(f"  clip {instance_id} failed: {error}")
                 continue
+            if result.returncode == 0 and os.path.exists(output_path):
+                downloaded += 1
+                print(f"  clip {instance_id} downloaded")
 
-            videos = sorted([f for f in os.listdir(sign_video_dir) if f.endswith(".mp4")])
-            print(f"\n--- Extracting '{vocab_word}': {len(videos)} videos ---")
+    print(f"\nClips downloaded: {downloaded}")
 
-            instances = subset[vocab_word].get("instances", [])
-            inst_map = {str(inst.get("instance_id", 0)): inst for inst in instances}
 
+def has_sample_shape(path):
+    try:
+        return np.load(path).shape == SAMPLE_SHAPE
+    except (OSError, ValueError, EOFError):
+        return False
+
+
+def extract_sequence(extractor, video_path, frame_start=1, frame_end=-1):
+    """Turn the signing part of one clip into a (SEQUENCE_LENGTH, 126) sample.
+
+    `frame_start` and `frame_end` are the 1-based bounds WLASL gives for the
+    sign inside the clip (-1 for "to the end"). Frames are mirrored first, so a
+    clip looks the way the mirrored webcam picture does and the hands land in
+    the same slots.
+
+    Returns None if the clip cannot be read or shows a hand in too few frames.
+    """
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None
+    try:
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        frame_start = max(frame_start, 1)
+        if frame_end == -1 or frame_end > total_frames:
+            frame_end = total_frames
+        if frame_end - frame_start + 1 < 3:
+            return None
+
+        features = []
+        for idx in np.linspace(frame_start - 1, frame_end - 1, FRAMES_PER_CLIP, dtype=int):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            frame_rgb = cv2.cvtColor(cv2.flip(frame, 1), cv2.COLOR_BGR2RGB)
+            hands = extractor.extract_hands(frame_rgb)
+            if hands:
+                features.append(normalize_frame(hands))
+    finally:
+        cap.release()
+
+    if len(features) < max(5, config.SEQUENCE_LENGTH // 2):
+        return None
+    return resample_sequence(features, target_length=config.SEQUENCE_LENGTH)
+
+
+def extract_samples(subset):
+    """Extract one sample per downloaded clip into data/raw/{sign}/."""
+    with HandKeypointExtractor(static_image_mode=True) as extractor:
+        for sign, entry in subset.items():
+            video_dir = os.path.join(VIDEO_DIR, sign)
+            if not os.path.isdir(video_dir):
+                print(f"  {sign}: no clips on disk")
+                continue
+            output_dir = os.path.join(config.RAW_DIR, sign)
+            os.makedirs(output_dir, exist_ok=True)
+
+            instances = {str(inst.get("instance_id", 0)): inst
+                         for inst in entry.get("instances", [])}
+            videos = sorted(f for f in os.listdir(video_dir) if f.endswith(".mp4"))
+            extracted = 0
             for video_file in videos:
-                instance_id = video_file.replace(".mp4", "")
-                output_path = os.path.join(sign_output_dir, f"sample_{instance_id}.npy")
-
-                # Re-extract if the existing file has the wrong shape
-                # (e.g. left over from the old averaged-pose pipeline).
-                if os.path.exists(output_path):
-                    try:
-                        if np.load(output_path).shape == EXPECTED_SHAPE:
-                            continue
-                    except Exception:
-                        pass
-
-                video_path = os.path.join(sign_video_dir, video_file)
-                cap = cv2.VideoCapture(video_path)
-                if not cap.isOpened():
+                instance_id = video_file[:-len(".mp4")]
+                # No leading zeros in the name: that is how dataset.py tells
+                # these samples from webcam recordings.
+                output_path = os.path.join(output_dir, f"sample_{instance_id}.npy")
+                if os.path.exists(output_path) and has_sample_shape(output_path):
+                    extracted += 1
                     continue
 
-                inst = inst_map.get(instance_id, {})
-                frame_start = inst.get("frame_start", 1)
-                frame_end = inst.get("frame_end", -1)
-                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                if frame_start < 1:
-                    frame_start = 1
-                if frame_end == -1 or frame_end > total_frames:
-                    frame_end = total_frames
-
-                num_range = frame_end - frame_start + 1
-                if num_range < 3:
-                    cap.release()
-                    continue
-
-                # Sample more frames densely; resample at the end.
-                target_samples = max(config.FRAMES_PER_SIGN, config.SEQUENCE_LENGTH * 2)
-                sample_indices = np.linspace(
-                    frame_start - 1, frame_end - 1, target_samples, dtype=int
-                )
-
-                frame_features = []
-                for idx in sample_indices:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-                    ret, frame = cap.read()
-                    if not ret:
-                        continue
-                    frame = cv2.flip(frame, 1)  # match webcam-mirrored convention
-                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    hands = extractor.extract_hands(frame_rgb)
-                    if hands:
-                        frame_features.append(normalize_frame(hands))
-
-                cap.release()
-
-                if len(frame_features) < max(5, config.SEQUENCE_LENGTH // 2):
-                    continue
-
-                seq = resample_sequence(frame_features,
-                                        target_length=config.SEQUENCE_LENGTH)
-                np.save(output_path, seq.astype(np.float32))
-
-            saved = 0
-            for fname in os.listdir(sign_output_dir):
-                if fname.endswith(".npy"):
-                    try:
-                        if np.load(os.path.join(sign_output_dir, fname)).shape == EXPECTED_SHAPE:
-                            saved += 1
-                    except Exception:
-                        pass
-            print(f"  '{vocab_word}': {saved} valid sequence samples")
-
-
-def print_summary():
-    """Print dataset summary after extraction."""
-    print("\n" + "=" * 50)
-    print("Dataset Summary")
-    print("=" * 50)
-    total = 0
-    for sign in config.VOCABULARY:
-        sign_dir = os.path.join(config.RAW_DIR, sign)
-        if os.path.isdir(sign_dir):
-            count = len([f for f in os.listdir(sign_dir) if f.endswith(".npy")])
-            total += count
-            print(f"  {sign:15s}: {count} samples")
-        else:
-            print(f"  {sign:15s}: 0 samples")
-    print(f"\n  Total: {total} samples across {config.NUM_CLASSES} classes")
+                inst = instances.get(instance_id, {})
+                sequence = extract_sequence(extractor, os.path.join(video_dir, video_file),
+                                            inst.get("frame_start", 1),
+                                            inst.get("frame_end", -1))
+                if sequence is not None:
+                    np.save(output_path, sequence.astype(np.float32))
+                    extracted += 1
+            print(f"  {sign}: {extracted} sample(s) from {len(videos)} clip(s)")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Download WLASL subset and extract keypoints")
+    parser = argparse.ArgumentParser(
+        description="Download the WLASL clips of the vocabulary and extract samples")
     parser.add_argument("--download-only", action="store_true",
-                        help="Only download videos, skip keypoint extraction")
+                        help="Download the clips, do not extract samples")
     parser.add_argument("--extract-only", action="store_true",
-                        help="Only extract keypoints from already-downloaded videos")
+                        help="Extract samples from the clips already on disk")
     args = parser.parse_args()
 
+    download_json()
+    subset = load_annotations()
     if not args.extract_only:
-        download_json()
-        subset = load_annotations()
         download_videos(subset)
-    else:
-        download_json()
-        subset = load_annotations()
-
     if not args.download_only:
-        extract_keypoints_from_videos(subset)
+        print("\nExtracting samples ...")
+        extract_samples(subset)
 
-    print_summary()
+    counts = count_samples()
+    print("\nSamples on disk (webcam recordings included)")
+    for sign in config.VOCABULARY:
+        print(f"  {sign:12s} {counts[sign]}")
+    print(f"  {'total':12s} {sum(counts.values())}")
 
 
 if __name__ == "__main__":

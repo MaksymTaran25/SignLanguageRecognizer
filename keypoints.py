@@ -1,45 +1,56 @@
-"""Hand keypoint extraction and normalization using MediaPipe Tasks API.
+"""Hand keypoint extraction and normalization.
 
-Per-frame feature: up to 2 hands × 21 landmarks × 3 coords = 126-D vector.
-Hands are slotted by their image x-position (leftmost → slot 0). When only
-one hand is visible, slot 1 is zero-filled. Normalization is done in a single
-shared frame so inter-hand geometry survives — critical for two-handed signs
-like 'more', 'help', 'water', 'please'.
+A frame becomes a 126-D vector: up to 2 hands x 21 landmarks x 3 coordinates.
+Hands are slotted by their position in the image (leftmost hand in slot 0), and
+slot 1 is zero-filled when only one hand is visible. Both hands are expressed in
+one shared frame of reference, so their position relative to each other survives
+normalization. That is what tells two-handed signs such as 'help' and 'want' apart.
+
+Every recorded sample was produced by `normalize_frame`, so changing what it
+returns means recording the samples again.
 """
 
 import os
 import urllib.request
 
 import numpy as np
-import mediapipe as mp
-from mediapipe.tasks.python import BaseOptions
-from mediapipe.tasks.python.vision import (
-    HandLandmarker,
-    HandLandmarkerOptions,
-    RunningMode,
-)
 
 import config
 
-MODEL_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
-MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
-MODEL_PATH = os.path.join(MODEL_DIR, "hand_landmarker.task")
+MODEL_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/latest/hand_landmarker.task")
+MODEL_PATH = os.path.join(config.MODELS_DIR, "hand_landmarker.task")
+
+WRIST = 0
+MIDDLE_MCP = 9
 
 
 def _ensure_model():
     if os.path.exists(MODEL_PATH):
         return
-    os.makedirs(MODEL_DIR, exist_ok=True)
-    print(f"Downloading hand landmarker model to {MODEL_PATH}...")
+    os.makedirs(config.MODELS_DIR, exist_ok=True)
+    print(f"Downloading the hand landmarker model to {MODEL_PATH} ...")
     urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
     print("Done.")
 
 
 class HandKeypointExtractor:
-    """Extracts up to 2 hands and produces a 126-D normalized frame vector."""
+    """Finds up to two hands in an RGB frame with MediaPipe.
+
+    MediaPipe is imported here and not at module level, so the pure functions
+    below can be used, and tested, without it.
+    """
 
     def __init__(self, static_image_mode=True, max_num_hands=config.MAX_HANDS,
                  min_detection_confidence=0.5):
+        import mediapipe as mp
+        from mediapipe.tasks.python import BaseOptions
+        from mediapipe.tasks.python.vision import (
+            HandLandmarker,
+            HandLandmarkerOptions,
+            RunningMode,
+        )
+
         _ensure_model()
         options = HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=MODEL_PATH),
@@ -47,35 +58,24 @@ class HandKeypointExtractor:
             num_hands=max_num_hands,
             min_hand_detection_confidence=min_detection_confidence,
         )
+        self._mp = mp
         self.landmarker = HandLandmarker.create_from_options(options)
         self.static_image_mode = static_image_mode
         self._frame_ts = 0
 
     def extract_hands(self, frame_rgb):
-        """Return a list of (21, 3) landmark arrays for every detected hand.
-
-        Order is undefined; caller should sort if a stable slot assignment matters.
-        """
-        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=frame_rgb)
+        """Return one (21, 3) landmark array per detected hand, in no fixed order."""
+        image = self._mp.Image(image_format=self._mp.ImageFormat.SRGB, data=frame_rgb)
         if self.static_image_mode:
             results = self.landmarker.detect(image)
         else:
-            self._frame_ts += 33  # ~30 fps in ms
+            self._frame_ts += 33  # video mode wants increasing timestamps (ms)
             results = self.landmarker.detect_for_video(image, self._frame_ts)
 
         if not results.hand_landmarks:
             return []
         return [np.array([[lm.x, lm.y, lm.z] for lm in hand])
                 for hand in results.hand_landmarks]
-
-    def extract_frame_features(self, frame_rgb):
-        """Run detection and return a 126-D normalized frame feature, or None
-        if no hand is visible in the frame.
-        """
-        hands = self.extract_hands(frame_rgb)
-        if not hands:
-            return None
-        return normalize_frame(hands)
 
     def close(self):
         self.landmarker.close()
@@ -88,29 +88,30 @@ class HandKeypointExtractor:
 
 
 def _sort_hands_by_x(hands):
-    """Sort detected hands left-to-right by mean x of their landmarks."""
+    """Order hands left to right by the mean x of their landmarks."""
     return sorted(hands, key=lambda h: float(np.mean(h[:, 0])))
 
 
 def normalize_frame(hands):
-    """Build the 126-D feature for one frame.
+    """Build the 126-D feature of one frame.
 
     Args:
         hands: list of (21, 3) arrays, one per detected hand.
 
     Returns:
-        np.ndarray of shape (126,). Slot 0 is the leftmost hand (or the only
-        hand). Slot 1 holds the rightmost hand, or zeros if only one hand was
-        seen. Both hands share the same origin (slot-0 wrist) and scale
-        (slot-0 wrist→middle-MCP), so inter-hand position is preserved.
+        np.ndarray of shape (126,). Slot 0 holds the leftmost hand, or the only
+        one. Slot 1 holds the other hand, or zeros. Both are relative to the
+        wrist of the slot-0 hand and divided by that hand's wrist to middle
+        knuckle distance, which removes position in the image and distance
+        from the camera.
     """
     if not hands:
         return np.zeros(config.FRAME_FEATURE_DIM, dtype=np.float32)
 
     hands = _sort_hands_by_x(hands)[:config.MAX_HANDS]
     primary = hands[0]
-    origin = primary[0]  # wrist of slot-0 hand
-    scale = float(np.linalg.norm(primary[9] - origin))  # wrist → middle MCP
+    origin = primary[WRIST]
+    scale = float(np.linalg.norm(primary[MIDDLE_MCP] - origin))
     if scale < 1e-6:
         scale = 1.0
 
@@ -120,26 +121,25 @@ def normalize_frame(hands):
             slots.append((hands[i] - origin) / scale)
         else:
             slots.append(np.zeros((config.LANDMARKS_PER_HAND,
-                                   config.COORDS_PER_LANDMARK),
-                                  dtype=np.float32))
+                                   config.COORDS_PER_LANDMARK)))
     return np.concatenate(slots, axis=0).flatten().astype(np.float32)
 
 
 def resample_sequence(frames, target_length=None):
-    """Resample a list of frame features to a fixed length via linear index sampling.
+    """Pick `target_length` evenly spaced frames from a list of frame features.
 
-    Pads with the last available frame if the input is shorter than target_length.
+    A list shorter than `target_length` repeats frames to fill it.
 
     Args:
-        frames: list of (126,) np arrays. May be empty.
+        frames: list of (126,) arrays. May be empty.
         target_length: defaults to config.SEQUENCE_LENGTH.
 
     Returns:
-        np.ndarray of shape (target_length, 126), or None if frames is empty.
+        np.ndarray of shape (target_length, 126), or None if `frames` is empty.
     """
     if target_length is None:
         target_length = config.SEQUENCE_LENGTH
-    if not frames:
+    if len(frames) == 0:
         return None
 
     arr = np.stack(frames, axis=0).astype(np.float32)
@@ -153,5 +153,5 @@ def resample_sequence(frames, target_length=None):
 
 
 def flatten_sequence(seq):
-    """Flatten a (T, 126) sequence into a 1-D feature vector for the MLP."""
-    return seq.reshape(-1).astype(np.float32)
+    """Flatten a (T, 126) sequence into the 1-D vector the classifier takes."""
+    return np.asarray(seq).reshape(-1).astype(np.float32)

@@ -1,141 +1,102 @@
-"""Train the MLP sign language classifier.
+"""Evaluate and train the sign classifier.
 
-Usage:
-    python train.py                     # Train with train/val/test split
-    python train.py --cross-validate    # 5-fold cross-validation
-    python train.py --cross-validate --folds 10
+    python train.py                    # cross-validate, then fit and save the model
+    python train.py --model mlp        # another classifier: logreg (default), mlp, knn
+    python train.py --folds 10
+    python train.py --augment          # add augmented copies (default for the mlp only)
+    python train.py --data my_samples  # another folder of per-sign folders
+    python train.py --skip-eval        # fit and save only
+
+The numbers printed come from cross-validation: every sample is predicted by a
+model that was trained without it. The model that is saved is then fitted on
+all samples.
 """
 
 import argparse
-import os
-import pickle
 
 import numpy as np
-from sklearn.neural_network import MLPClassifier
-from sklearn.model_selection import StratifiedKFold
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import Pipeline
 
 import config
-from dataset import load_dataset, split_dataset, augment_dataset
-from evaluate import evaluate_model, plot_confusion_matrix
+from classifiers import MODELS, fit_model, save_model
+from dataset import WEBCAM, WLASL, load_dataset
+from evaluate import confused_pairs, cross_validate, plot_confusion_matrix, report
 
 
-def build_pipeline(verbose=True):
-    """Build a sklearn pipeline: StandardScaler + MLP."""
-    mlp = MLPClassifier(
-        hidden_layer_sizes=config.HIDDEN_LAYERS,
-        activation="relu",
-        solver="adam",
-        alpha=config.L2_ALPHA,
-        learning_rate_init=config.LEARNING_RATE,
-        max_iter=config.MAX_ITER,
-        early_stopping=config.EARLY_STOPPING,
-        validation_fraction=0.15,
-        random_state=config.RANDOM_STATE,
-        verbose=verbose,
-    )
-    return Pipeline([
-        ("scaler", StandardScaler()),
-        ("mlp", mlp),
-    ])
+def evaluate(dataset, model_name, n_folds, augment, target_per_class):
+    """Cross-validate, print the results and save the confusion matrix."""
+    labels = dataset.labels
+    _, counts = np.unique(dataset.y, return_counts=True)
+    if counts.min() < n_folds:
+        print(f"Skipping cross-validation: it needs at least {n_folds} samples of "
+              f"every sign, and the rarest sign has {counts.min()}.")
+        return None
 
+    print(f"\n{n_folds}-fold cross-validation: {MODELS[model_name].title.lower()}"
+          f"{' with augmentation' if augment else ''}")
+    scores, predictions = cross_validate(model_name, dataset.X, dataset.y, n_folds=n_folds,
+                                         augment=augment, target_per_class=target_per_class)
+    for fold, score in enumerate(scores, start=1):
+        print(f"  fold {fold}: {score:.3f}")
+    print(f"  mean accuracy: {scores.mean():.3f}  (standard deviation {scores.std():.3f})")
+    for source, title in ((WEBCAM, "webcam recordings"), (WLASL, "WLASL samples")):
+        of_source = dataset.source == source
+        if of_source.any() and not of_source.all():
+            correct = np.mean(predictions[of_source] == dataset.y[of_source])
+            print(f"  on the {int(of_source.sum())} {title}: {correct:.3f}")
 
-def train_and_evaluate(X, y, labels, target_per_class, no_augment):
-    """Split first, augment ONLY the training set, evaluate on real held-out data."""
-    X_train, X_val, X_test, y_train, y_val, y_test = split_dataset(X, y)
+    print("\n" + report(dataset.y, predictions, labels))
+    pairs = confused_pairs(dataset.y, predictions, labels)
+    if pairs:
+        print("Most frequent mistakes:")
+        for true_sign, predicted, count in pairs:
+            print(f"  {true_sign} read as {predicted}: {count}")
 
-    if not no_augment:
-        X_train, y_train = augment_dataset(X_train, y_train,
-                                           target_per_class=target_per_class)
-
-    pipeline = build_pipeline()
-    print("\nTraining MLP classifier...")
-    pipeline.fit(X_train, y_train)
-
-    print("\n--- Validation Set (held-out, NOT augmented) ---")
-    evaluate_model(pipeline, X_val, y_val, labels)
-
-    print("\n--- Test Set (held-out, NOT augmented) ---")
-    evaluate_model(pipeline, X_test, y_test, labels)
-    plot_confusion_matrix(pipeline, X_test, y_test, labels)
-
-    return pipeline
-
-
-def cross_validate(X, y, n_folds, target_per_class, no_augment):
-    """Stratified k-fold CV. Augmentation applied PER FOLD on the training
-    portion only — held-out folds stay clean, so reported metrics reflect
-    real generalization."""
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True,
-                          random_state=config.RANDOM_STATE)
-    scores = []
-    for fold, (train_idx, test_idx) in enumerate(skf.split(X, y), start=1):
-        X_tr, y_tr = X[train_idx], y[train_idx]
-        X_te, y_te = X[test_idx], y[test_idx]
-        if not no_augment:
-            X_tr, y_tr = augment_dataset(X_tr, y_tr,
-                                         target_per_class=target_per_class)
-        pipeline = build_pipeline(verbose=False)
-        pipeline.fit(X_tr, y_tr)
-        acc = pipeline.score(X_te, y_te)
-        print(f"  Fold {fold}: {acc:.4f}")
-        scores.append(acc)
-    scores = np.array(scores)
-    print(f"\n{n_folds}-Fold CV: mean={scores.mean():.4f} "
-          f"(+/- {scores.std() * 2:.4f})")
+    path = plot_confusion_matrix(
+        dataset.y, predictions, labels,
+        title=f"{MODELS[model_name].title}: {len(dataset)} samples, each predicted by a "
+              f"model trained without it ({n_folds}-fold)")
+    print(f"\nConfusion matrix saved to {path}")
     return scores
 
 
-def fit_final_model(X, y, target_per_class, no_augment):
-    """Fit one final model on ALL data (with augmentation) for inference."""
-    if not no_augment:
-        X, y = augment_dataset(X, y, target_per_class=target_per_class)
-    pipeline = build_pipeline()
-    print("\nFitting final model on all data...")
-    pipeline.fit(X, y)
-    return pipeline
-
-
-def save_model(pipeline, path=None):
-    """Save trained pipeline to disk."""
-    if path is None:
-        path = os.path.join(config.MODELS_DIR, "sign_classifier.pkl")
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        pickle.dump(pipeline, f)
-    print(f"\nModel saved to {path}")
-
-
 def main():
-    parser = argparse.ArgumentParser(description="Train sign language classifier")
-    parser.add_argument("--cross-validate", action="store_true",
-                        help="Run k-fold cross-validation")
+    parser = argparse.ArgumentParser(description="Evaluate and train the sign classifier")
+    parser.add_argument("--model", choices=sorted(MODELS), default=config.DEFAULT_MODEL,
+                        help=f"Classifier to train (default: {config.DEFAULT_MODEL})")
+    parser.add_argument("--data", default=None,
+                        help=f"Folder of per-sign folders (default: {config.RAW_DIR})")
     parser.add_argument("--folds", type=int, default=config.N_FOLDS,
-                        help=f"Number of CV folds (default: {config.N_FOLDS})")
-    parser.add_argument("--data-dir", type=str, default=None,
-                        help="Custom data directory")
-    parser.add_argument("--no-augment", action="store_true",
-                        help="Skip data augmentation")
-    parser.add_argument("--target-per-class", type=int, default=60,
-                        help="Target samples per class after augmentation (default: 60)")
+                        help=f"Number of cross-validation folds (default: {config.N_FOLDS})")
+    parser.add_argument("--augment", action=argparse.BooleanOptionalAction, default=None,
+                        help="Add augmented copies of the training samples "
+                             "(default: only for the mlp)")
+    parser.add_argument("--target-per-class", type=int, default=config.TARGET_PER_CLASS,
+                        help="Samples per sign after augmentation "
+                             f"(default: {config.TARGET_PER_CLASS})")
+    parser.add_argument("--skip-eval", action="store_true",
+                        help="Do not cross-validate, only fit and save the model")
+    parser.add_argument("--output", default=None,
+                        help=f"Where to save the model (default: {config.MODEL_PATH})")
     args = parser.parse_args()
 
-    X, y, labels = load_dataset(args.data_dir)
+    try:
+        dataset = load_dataset(args.data)
+    except ValueError as error:
+        print(f"Error: {error}")
+        return 1
+    augment = MODELS[args.model].augment if args.augment is None else args.augment
 
-    if args.cross_validate:
-        print(f"\n=== {args.folds}-Fold Cross-Validation "
-              "(augmentation per-fold, held-out folds clean) ===")
-        cross_validate(X, y, args.folds, args.target_per_class, args.no_augment)
+    if not args.skip_eval:
+        evaluate(dataset, args.model, args.folds, augment, args.target_per_class)
 
-    print("\n=== Train/Val/Test (held-out test never augmented) ===")
-    train_and_evaluate(X, y, labels, args.target_per_class, args.no_augment)
-
-    # Final model for inference: trained on ALL data + augmentation.
-    print("\n=== Final inference model ===")
-    pipeline = fit_final_model(X, y, args.target_per_class, args.no_augment)
-    save_model(pipeline)
+    print(f"\nFitting the {MODELS[args.model].title.lower()} on all {len(dataset)} samples ...")
+    classifier = fit_model(args.model, dataset.X, dataset.y, augment=augment,
+                           target_per_class=args.target_per_class)
+    path = save_model(classifier, len(dataset), args.output)
+    print(f"Model saved to {path}")
+    print("Next: python demo.py")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
