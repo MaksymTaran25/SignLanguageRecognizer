@@ -2,18 +2,23 @@
 
 [![CI](https://github.com/MaksymTaran25/SignLanguageRecognizer/actions/workflows/ci.yml/badge.svg)](https://github.com/MaksymTaran25/SignLanguageRecognizer/actions/workflows/ci.yml)
 
-Recognizes 11 ASL signs in real time from a webcam and speaks them:
+Recognizes ASL signs in real time from a webcam and speaks them. I trained it
+on 11:
 
 `hello` · `thank_you` · `yes` · `no` · `please` · `sorry` · `help` · `want` · `eat` · `drink` · `I`
 
-You teach it your own signing: record 25 takes of each sign (about 20 minutes),
-train (a second), run the demo. No samples ship with the repo.
+The 11 are what I recorded, not a limit: the vocabulary is a list in
+`config.py`, and [adding a sign](#add-a-sign) is one line there plus your
+recordings of it.
+
+You teach it your own signing: record 25 takes of each sign (about 20 minutes
+for the 11), train (a second), run the demo. No samples ship with the repo.
 
 ```
 Webcam → MediaPipe Hands (up to 2 hands × 21 landmarks)
        → normalization into one shared frame of reference (126 numbers per frame)
        → the last 15 frames, resampled to 10 (1260 numbers)
-       → StandardScaler → logistic regression → 11 signs
+       → StandardScaler → logistic regression → one of the trained signs
        → majority vote over 5 predictions → hold for 1 s → shown and spoken
 ```
 
@@ -21,7 +26,7 @@ Webcam → MediaPipe Hands (up to 2 hands × 21 landmarks)
 
 ```bash
 pip install -r requirements.txt
-python collect_data.py     # record the 11 signs with your webcam
+python collect_data.py     # record the signs with your webcam
 python train.py            # cross-validate, then save the model
 python demo.py             # recognize live, q to quit
 ```
@@ -33,8 +38,9 @@ Linux with Python 3.10 and 3.12 in CI.
 
 These numbers come from my own data, which is not in the repo: 275 webcam
 recordings of myself (25 per sign, one sitting) and 50 samples extracted from
-[WLASL](https://github.com/dxli94/WLASL) clips of other signers. `python
-benchmark.py` prints the same table for whatever you have recorded.
+[WLASL](https://github.com/dxli94/WLASL) clips of other signers. Every number
+is for the 11 signs above. `python benchmark.py` prints the same table for
+whatever you have recorded.
 
 | Model | Features | Random folds | Later takes | Other signers |
 |---|---|---|---|---|
@@ -96,7 +102,8 @@ trained without it.*
 
 - **One signer.** A model trained on your recordings is a model of your hands,
   your camera and your room on one day.
-- **It has no "none of these".** Any hand pose is read as one of the 11 signs,
+- **It has no "none of these".** Any hand pose is read as one of the trained
+  signs,
   and the confidence threshold filters out little of it: of 45 WLASL clips of
   nine signs outside the vocabulary, the model read 39 as one of its 11 with
   a confidence above the demo's threshold (the MLP: 40).
@@ -104,6 +111,10 @@ trained without it.*
   ASL expresses with the face or the body.
 - **Hands are told apart by position.** The leftmost hand in the picture is
   "the first hand". When the hands cross, the features swap.
+- **Measured on 11 signs.** The code takes any number of signs, but I have not
+  measured a larger vocabulary. Since the average hand pose carries the
+  decision here, expect mistakes between signs with a similar hand shape as
+  the list grows.
 - **Landmarks depend on the library versions.** MediaPipe and OpenCV return
   slightly different landmarks for the same video from one version to the
   next. The results above were produced with MediaPipe 0.10.33 and OpenCV
@@ -116,7 +127,7 @@ trained without it.*
 ### Record
 
 ```bash
-python collect_data.py                        # all 11 signs, 25 takes each
+python collect_data.py                        # every sign, 25 takes each
 python collect_data.py --signs hello yes      # some signs
 python collect_data.py --samples 40
 ```
@@ -134,8 +145,8 @@ python download_wlasl.py                  # download the clips, extract samples
 python download_wlasl.py --extract-only   # from the clips already on disk
 ```
 
-Downloads the WLASL clips of the 11 signs with yt-dlp and extracts one sample
-per clip. Many of the listed clips are gone from the sites that hosted them;
+Downloads the WLASL clips of the vocabulary's signs with yt-dlp and extracts
+one sample per clip. Many of the listed clips are gone from the sites that hosted them;
 I got 2 to 7 per sign. They give you the "Other signers" test. WLASL has its
 own terms of use; read them first.
 
@@ -173,6 +184,20 @@ The window shows the landmarks, the current reading, its confidence, the frame
 rate and how full the buffer is. A sign is spoken once, and again only after
 another sign or after the hands have left the picture. Speech uses the `say`
 program on macOS and pyttsx3 elsewhere, if it is installed.
+
+### Add a sign
+
+```bash
+# 1. add "water" to VOCABULARY in config.py
+python collect_data.py --signs water   # 2. record it
+python train.py                        # 3. train again
+```
+
+Nothing else changes: the recorder, the training and the WLASL download read
+that list, and the demo takes its signs from the trained model. Write a sign
+of two words with an underscore, as in `thank_you`; the name is also what the
+WLASL download looks up. After adding signs, look at the confusion matrix
+`train.py` writes to see which ones the model mixes up.
 
 ## How it works
 
