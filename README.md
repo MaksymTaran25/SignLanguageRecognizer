@@ -87,7 +87,7 @@ samples) and `--model mlp` 94.5% (96.7% and 82.0%). Repeated five times, the
 two tie overall: the MLP reads the other signers' clips better once a few of
 them are in the training set, the logistic regression the webcam recordings.
 
-![Confusion matrix](models/confusion_matrix.png)
+![Confusion matrix](docs/confusion_matrix.png)
 
 *Logistic regression on all 325 samples. Every sample is predicted by a model
 trained without it.*
@@ -104,6 +104,12 @@ trained without it.*
   ASL expresses with the face or the body.
 - **Hands are told apart by position.** The leftmost hand in the picture is
   "the first hand". When the hands cross, the features swap.
+- **Landmarks depend on the library versions.** MediaPipe and OpenCV return
+  slightly different landmarks for the same video from one version to the
+  next. The results above were produced with MediaPipe 0.10.33 and OpenCV
+  4.13. Extracting the 50 WLASL clips again with MediaPipe 1.2 and OpenCV 5.1
+  changed the answer for none of them with the logistic regression, 1 with
+  the nearest neighbour and 3 with the MLP.
 
 ## Usage
 
@@ -145,6 +151,7 @@ python train.py --skip-eval      # fit and save only
 Prints the accuracy per fold, precision and recall per sign and the most
 frequent mistakes, and writes the confusion matrix to
 `models/confusion_matrix.png`. The saved model is then fitted on all samples.
+Like `data/`, the `models/` folder is ignored by git.
 
 ### Benchmark
 
@@ -209,8 +216,9 @@ made-up frames.
 ├── download_wlasl.py   # WLASL clips → samples of other signers
 ├── ui.py, voice.py     # camera and drawing helpers, text-to-speech
 ├── tests/              # 60 tests, no camera or network needed
-├── data/raw/           # your samples (not committed)
-└── models/             # trained model, MediaPipe model (not committed)
+├── docs/               # the figure in this README
+├── data/raw/           # your samples (created on first use, not committed)
+└── models/             # trained model, MediaPipe model (same)
 ```
 
 ## Development

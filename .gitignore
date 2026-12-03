@@ -1,9 +1,8 @@
 # Recorded samples and downloaded WLASL videos stay local
 data/
 
-# Trained model and the MediaPipe model (downloaded on first run)
-models/*.pkl
-models/*.task
+# Trained model, its confusion matrix, and the MediaPipe model (downloaded on first run)
+models/
 
 __pycache__/
 *.pyc
