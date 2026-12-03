@@ -1,120 +1,232 @@
-# Gesture-Based Sign Language Subset Recognizer
+# Sign Language Recognizer
 
-Real-time ASL sign language recognition using MediaPipe hand landmarks and an
-MLP classifier over **temporal sequences**. Recognizes 11 common ASL signs
-from webcam input.
+[![CI](https://github.com/MaksymTaran25/SignLanguageRecognizer/actions/workflows/ci.yml/badge.svg)](https://github.com/MaksymTaran25/SignLanguageRecognizer/actions/workflows/ci.yml)
 
-## Vocabulary (11 signs)
+Recognizes 11 ASL signs in real time from a webcam and speaks them:
 
-`hello` · `thank_you` · `yes` · `no` · `please` · `sorry` · `help` · `want`
-· `eat` · `drink` · `I`
+`hello` · `thank_you` · `yes` · `no` · `please` · `sorry` · `help` · `want` · `eat` · `drink` · `I`
 
-The list lives in `config.py`, so adding a sign means recording samples for it
-and adding it there.
-
-## Results
-
-325 recorded sequences, stratified 5-fold cross-validation with augmentation
-applied to the training folds only: **94.2% mean accuracy** (folds 87.7% to
-96.9%). The confusion matrix from the held-out test split is in
-`models/confusion_matrix.png`; the main confusion is `no` vs `drink`.
-
-## Pipeline
+You teach it your own signing: record 25 takes of each sign (about 20 minutes),
+train (a second), run the demo. No samples ship with the repo.
 
 ```
 Webcam → MediaPipe Hands (up to 2 hands × 21 landmarks)
-       → Per-frame normalization (shared origin/scale, 126-D)
-       → Rolling buffer of 15 frames → resample to 10 frames
-       → Flatten to 1260-D → StandardScaler → MLP (512 → 256 → 128)
-       → 11-class softmax → majority-vote smoothing
+       → normalization into one shared frame of reference (126 numbers per frame)
+       → the last 15 frames, resampled to 10 (1260 numbers)
+       → StandardScaler → logistic regression → 11 signs
+       → majority vote over 5 predictions → hold for 1 s → shown and spoken
 ```
 
-The model sees the **trajectory** of the hands across the sign, not just an
-averaged static pose. Two-handed signs (`help`, `please`, ...) work because both hands are normalized in a shared
-reference frame, so their relative geometry is preserved.
-
-## Setup
+## Quick start
 
 ```bash
 pip install -r requirements.txt
+python collect_data.py     # record the 11 signs with your webcam
+python train.py            # cross-validate, then save the model
+python demo.py             # recognize live, q to quit
 ```
 
-Requires Python 3.8+ and a webcam.
+Needs a webcam. Developed on macOS with Python 3.9; the tests also run on
+Linux with Python 3.10 and 3.12 in CI.
+
+## Results
+
+These numbers come from my own data, which is not in the repo: 275 webcam
+recordings of myself (25 per sign, one sitting) and 50 samples extracted from
+[WLASL](https://github.com/dxli94/WLASL) clips of other signers. `python
+benchmark.py` prints the same table for whatever you have recorded.
+
+| Model | Features | Random folds | Later takes | Other signers |
+|---|---|---|---|---|
+| **Logistic regression** (default) | 1260-D sequence | 97.3% ± 2.1% | 98.2% | 64.0% (32/50) |
+| Logistic regression | 126-D mean pose | 97.5% ± 2.1% | 97.1% | 68.0% (34/50) |
+| 1-nearest neighbour | 1260-D sequence | 97.2% ± 2.2% | 97.5% | 74.0% (37/50) |
+| 1-nearest neighbour | 126-D mean pose | 98.3% ± 2.3% | 97.8% | 74.0% (37/50) |
+| MLP 512-256-128 + augmentation | 1260-D sequence | 96.4% ± 3.3% | 94.2% | 68.0% (34/50) |
+| MLP 512-256-128 | 1260-D sequence | 94.1% ± 3.8% | 94.2% | 48.0% (24/50) |
+| MLP 512-256-128 | 126-D mean pose | 93.7% ± 4.3% | 94.9% | 62.0% (31/50) |
+
+Chance is 9.1%. The three columns are three different questions:
+
+- **Random folds**: the webcam recordings only, stratified 5-fold
+  cross-validation repeated 5 times (mean ± standard deviation over the 25
+  folds). Same person, same sitting.
+- **Later takes**: the webcam recordings only, each fold holding out a block of
+  5 consecutive takes of every sign, so a test sample never has both of its
+  neighbours in time in the training set.
+- **Other signers**: trained on all 275 webcam recordings, tested on the 50
+  WLASL samples. Other people, other cameras.
+
+What I take from it:
+
+1. **For one signer the problem is nearly linear.** Once the landmarks are
+   normalized, logistic regression reaches 97% and a single nearest neighbour
+   does as well. The project started with the MLP. It has about 810,000 weights
+   for 275 samples and ends up a little behind (96.4%, and 94.2% on later
+   takes), so the default is now the logistic regression: as accurate, a
+   143 KB model in place of a 9.8 MB one, and nothing to tune. The nearest
+   neighbour is not the default because it is always 100% sure, and the demo
+   needs a confidence it can hold a sign back with.
+2. **The motion adds nothing on this vocabulary.** The average hand pose of a
+   sample (126 numbers) identifies the sign as well as the whole sequence
+   (1260). The sequence input stays because it costs nothing here, but these
+   results are no evidence that the model uses movement.
+3. **Consecutive takes do not inflate the score.** "Later takes" matches
+   "Random folds", so the cross-validation is not just matching near-copies.
+4. **It does not transfer to other people.** 64 to 74% on other signers. With
+   50 clips one clip is 2 points, so this column cannot rank the models; it
+   shows the size of the gap.
+5. **Augmentation matters for the MLP only.** It adds 2 points for the same
+   signer and far more for other signers (24 to 34 of 50). It makes no
+   measurable difference to the logistic regression, which trains without it.
+
+When WLASL samples are in `data/raw`, `python train.py` trains on both kinds
+together. On all 325 samples the logistic regression then scores 93.2% in
+5-fold cross-validation (97.1% on the webcam recordings, 72.0% on the WLASL
+samples) and `--model mlp` 94.5% (96.7% and 82.0%). Repeated five times, the
+two tie overall: the MLP reads the other signers' clips better once a few of
+them are in the training set, the logistic regression the webcam recordings.
+
+![Confusion matrix](models/confusion_matrix.png)
+
+*Logistic regression on all 325 samples. Every sample is predicted by a model
+trained without it.*
+
+## Limitations
+
+- **One signer.** A model trained on your recordings is a model of your hands,
+  your camera and your room on one day.
+- **It has no "none of these".** Any hand pose is read as one of the 11 signs,
+  and the confidence threshold filters out little of it: of 45 WLASL clips of
+  nine signs outside the vocabulary, the model read 39 as one of its 11 with
+  a confidence above the demo's threshold (the MLP: 40).
+- **Isolated signs only.** No sentences, no fingerspelling, and nothing that
+  ASL expresses with the face or the body.
+- **Hands are told apart by position.** The leftmost hand in the picture is
+  "the first hand". When the hands cross, the features swap.
 
 ## Usage
 
-### 1. Get training data
-
-The most reliable model comes from **personal recordings**: webcam lighting,
-hand size, and signing style match between training and demo. WLASL is good
-for bootstrapping but not enough on its own.
-
-#### Personal recordings (recommended)
+### Record
 
 ```bash
-python collect_data.py                              # all 11 signs, 15 each
-python collect_data.py --signs hello yes --samples 30
+python collect_data.py                        # all 11 signs, 25 takes each
+python collect_data.py --signs hello yes      # some signs
+python collect_data.py --samples 40
 ```
 
-Press SPACE to start a recording (short countdown, then ~15 frames captured).
-Aim for at least 20–30 samples per sign, with mild variation in distance,
-angle, and speed.
+SPACE starts a take: a short countdown, then 15 frames. Vary distance, angle
+and speed a little between takes. `python dataset.py` shows what is on disk.
 
-#### WLASL bootstrap (optional)
+Samples go to `data/raw/{sign}/sample_0000.npy`, one `(10, 126)` array each.
+The folder is ignored by git.
+
+### Other signers (optional)
 
 ```bash
-python download_wlasl.py                # download videos + extract sequences
-python download_wlasl.py --extract-only # re-extract from cached videos
+python download_wlasl.py                  # download the clips, extract samples
+python download_wlasl.py --extract-only   # from the clips already on disk
 ```
 
-Each sample is saved as a `(SEQUENCE_LENGTH, 126)` float32 array under
-`data/raw/{sign}/sample_XXXX.npy`.
+Downloads the WLASL clips of the 11 signs with yt-dlp and extracts one sample
+per clip. Many of the listed clips are gone from the sites that hosted them;
+I got 2 to 7 per sign. They give you the "Other signers" test. WLASL has its
+own terms of use; read them first.
 
-### 2. Train
+### Train
 
 ```bash
-python train.py                          # train + evaluate on held-out test set
-python train.py --cross-validate         # stratified 5-fold CV
-python train.py --target-per-class 80    # more aggressive augmentation
+python train.py                  # cross-validate, save models/sign_classifier.pkl
+python train.py --model mlp      # logreg (default), mlp, knn
+python train.py --folds 10
+python train.py --skip-eval      # fit and save only
 ```
 
-Saves `models/sign_classifier.pkl` and a confusion matrix to
-`models/confusion_matrix.png`.
+Prints the accuracy per fold, precision and recall per sign and the most
+frequent mistakes, and writes the confusion matrix to
+`models/confusion_matrix.png`. The saved model is then fitted on all samples.
 
-### 3. Run the demo
+### Benchmark
+
+```bash
+python benchmark.py
+python benchmark.py --repeats 2   # faster, noisier
+```
+
+### Demo
 
 ```bash
 python demo.py
-python demo.py --threshold 0.7   # require higher confidence
+python demo.py --threshold 0.7    # ask for more confidence
+python demo.py --hold-time 0.5    # recognize faster
+python demo.py --no-voice
 ```
 
-Live feed shows landmark overlay, predicted sign, confidence bar, FPS, and
-buffer fill. Press `q` to quit.
+The window shows the landmarks, the current reading, its confidence, the frame
+rate and how full the buffer is. A sign is spoken once, and again only after
+another sign or after the hands have left the picture. Speech uses the `say`
+program on macOS and pyttsx3 elsewhere, if it is installed.
 
-## Architecture
+## How it works
 
-- **Per-frame feature** (126-D): up to 2 hands × 21 landmarks × 3 coords.
-  Hands are slotted by image x-position (slot 0 = leftmost). Both share a
-  single normalization frame (slot-0 wrist origin, slot-0 wrist→middle-MCP
-  scale), so inter-hand geometry is preserved. Missing slots are zero-padded.
-- **Sequence feature** (1260-D): 10 frames × 126.
-- **Classifier**: `StandardScaler` → MLP (512 → 256 → 128, ReLU) → softmax.
-- **Augmentation**: per-sample coherent scale + rotation + per-frame noise +
-  small time-jitter resampling. Same transform across the trajectory so
-  motion identity is preserved.
-- **Smoothing at inference**: majority vote over the last 5 predictions.
+**Features** (`keypoints.py`). MediaPipe gives 21 landmarks per hand in image
+coordinates. Both hands are moved into one frame of reference: the wrist of
+the leftmost hand is the origin, and that hand's wrist to middle knuckle
+distance is the unit. This removes where the hands are in the picture and how
+far they are from the camera, and keeps where they are relative to each other,
+which is what two-handed signs such as `help` and `want` need. A missing second
+hand is 63 zeros.
+
+**Samples.** A take is 15 frames, of which those with a detected hand are
+resampled to 10. The demo keeps the last 15 such frames and resamples them the
+same way, so a live window has the shape of a training sample.
+
+**Augmentation** (`dataset.py`, used by the MLP). One scale and one rotation
+for the whole sequence, small noise on every landmark, and a slight time
+warp. Only training data is ever augmented: in cross-validation the copies are
+made inside each fold, from its training part.
+
+**Steady readings** (`recognizer.py`). A prediction per frame flickers, so the
+demo takes a majority vote over the last 5 predictions and counts a sign only
+after it has been the confident result for a full second. A frame without a
+detected hand costs one buffered frame, so a short detector dropout does not
+restart anything. This part has no camera or window in it and is tested with
+made-up frames.
 
 ## Project structure
 
 ```
-├── config.py           # vocabulary, sequence/feature sizes, MLP hyperparams
-├── keypoints.py        # MediaPipe extraction, 2-hand normalization, resampling
-├── download_wlasl.py   # WLASL download + sequence extraction
-├── collect_data.py     # webcam sequence collection
-├── dataset.py          # loading + temporal augmentation + train/val/test split
-├── train.py            # MLP training + cross-validation
-├── evaluate.py         # accuracy, F1, confusion matrix, top confused pairs
-├── demo.py             # real-time inference with rolling buffer
-├── data/raw/           # per-sign sequence samples (T, 126), not committed
-└── models/             # classifier + MediaPipe model (downloaded on first run)
+├── config.py           # vocabulary, sizes, defaults
+├── keypoints.py        # MediaPipe extraction, normalization, resampling
+├── dataset.py          # loading samples, augmentation
+├── classifiers.py      # the three models, saving and loading
+├── evaluate.py         # cross-validation, report, confusion matrix
+├── train.py            # evaluate and train
+├── benchmark.py        # models x features x test protocols
+├── recognizer.py       # per-frame predictions → steady readings
+├── demo.py             # live recognition
+├── collect_data.py     # record samples with the webcam
+├── download_wlasl.py   # WLASL clips → samples of other signers
+├── ui.py, voice.py     # camera and drawing helpers, text-to-speech
+├── tests/              # 60 tests, no camera or network needed
+├── data/raw/           # your samples (not committed)
+└── models/             # trained model, MediaPipe model (not committed)
 ```
+
+## Development
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+ruff check .
+```
+
+The tests run on made-up samples in the shape of real ones. They cover the
+normalization, the sample numbering (a new take must never overwrite an old
+one), the augmentation, that no test sample can reach training in
+cross-validation, that a saved model answers with sign names, and the demo's
+reading logic.
+
+## License
+
+[MIT](LICENSE)
